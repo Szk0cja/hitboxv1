@@ -1,0 +1,245 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.9.4
+      - name: pliki moda
+        run: |
+          mkdir -p mod/src/main/resources mod/src/main/java/com/example/hitbox
+          cd mod
+          cat > settings.gradle <<'KONIEC'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'playerhitbox'
+          KONIEC
+          cat > gradle.properties <<'KONIEC'
+          org.gradle.jvmargs=-Xmx2G
+          loom_version=1.20-SNAPSHOT
+          KONIEC
+          cat > build.gradle <<'KONIEC'
+          plugins {
+              id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+          }
+          version = '1.0.0'
+          repositories {
+              maven { url = 'https://maven.terraformersmc.com/releases/' }
+          }
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.4'
+              mappings 'net.fabricmc:yarn:1.21.4+build.8:v2'
+              modImplementation 'net.fabricmc:fabric-loader:0.20.1'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.119.4+1.21.4'
+              modImplementation 'com.terraformersmc:modmenu:13.0.3'
+          }
+          tasks.withType(JavaCompile).configureEach { options.release = 21 }
+          KONIEC
+          cat > src/main/resources/fabric.mod.json <<'KONIEC'
+          {
+            "schemaVersion": 1,
+            "id": "playerhitbox",
+            "version": "1.0.0",
+            "name": "Player Hitbox",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.example.hitbox.HitboxMod"],
+              "modmenu": ["com.example.hitbox.ModMenuHook"]
+            },
+            "depends": { "minecraft": "1.21.4", "fabricloader": ">=0.16", "fabric-api": "*", "java": ">=21" },
+            "suggests": { "modmenu": "*" }
+          }
+          KONIEC
+          cat > src/main/java/com/example/hitbox/Config.java <<'KONIEC'
+          package com.example.hitbox;
+
+          import com.google.gson.Gson;
+          import net.fabricmc.loader.api.FabricLoader;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+
+          public class Config {
+              public boolean enabled = true;
+              public boolean showOwn = false;
+              public int normalColor = 0xFFFFFF;
+              public int targetColor = 0xFF0000;
+
+              private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("playerhitbox.json");
+              public static Config INSTANCE = load();
+
+              private static Config load() {
+                  try {
+                      Config c = new Gson().fromJson(Files.readString(FILE), Config.class);
+                      if (c != null) return c;
+                  } catch (Exception ignored) {
+                      // brak pliku albo uszkodzony: ustawienia domyslne
+                  }
+                  return new Config();
+              }
+
+              public void save() {
+                  try {
+                      Files.writeString(FILE, new Gson().toJson(this));
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+          }
+          KONIEC
+          cat > src/main/java/com/example/hitbox/HitboxMod.java <<'KONIEC'
+          package com.example.hitbox;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
+          import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.render.RenderLayer;
+          import net.minecraft.client.render.VertexConsumer;
+          import net.minecraft.client.render.VertexRendering;
+          import net.minecraft.client.util.InputUtil;
+          import net.minecraft.entity.Entity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import net.minecraft.util.math.Box;
+          import net.minecraft.util.math.Vec3d;
+          import org.lwjgl.glfw.GLFW;
+
+          public class HitboxMod implements ClientModInitializer {
+              @Override
+              public void onInitializeClient() {
+                  KeyBinding open = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "Ustawienia hitboxow", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_K, "Player Hitbox"));
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      while (open.wasPressed()) client.setScreen(new ConfigScreen(null));
+                  });
+                  WorldRenderEvents.AFTER_ENTITIES.register(this::render);
+              }
+
+              private void render(WorldRenderContext ctx) {
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  Config cfg = Config.INSTANCE;
+                  if (!cfg.enabled || mc.world == null || mc.player == null || ctx.consumers() == null) return;
+
+                  float delta = ctx.tickCounter().getTickDelta(false);
+                  Entity target = mc.targetedEntity; // tylko w zasiegu uderzenia
+                  Vec3d cam = ctx.camera().getPos();
+                  VertexConsumer lines = ctx.consumers().getBuffer(RenderLayer.getLines());
+
+                  for (PlayerEntity p : mc.world.getPlayers()) {
+                      if (p.isSpectator() || p.isInvisibleTo(mc.player)) continue;
+                      if (p == mc.player && (!cfg.showOwn || mc.options.getPerspective().isFirstPerson())) continue;
+
+                      int c = p == target ? cfg.targetColor : cfg.normalColor;
+                      VertexRendering.drawBox(ctx.matrixStack(), lines, box(p, delta).offset(-cam.x, -cam.y, -cam.z),
+                              (c >> 16 & 255) / 255f, (c >> 8 & 255) / 255f, (c & 255) / 255f, 1f);
+                  }
+              }
+
+              // hitbox w plynnej (interpolowanej) pozycji
+              private static Box box(PlayerEntity p, float delta) {
+                  return p.getBoundingBox().offset(p.getLerpedPos(delta).subtract(p.getPos()));
+              }
+          }
+          KONIEC
+          cat > src/main/java/com/example/hitbox/ConfigScreen.java <<'KONIEC'
+          package com.example.hitbox;
+
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+          import java.util.function.IntConsumer;
+
+          public class ConfigScreen extends Screen {
+              private final Screen parent;
+              private final Config cfg = Config.INSTANCE;
+
+              public ConfigScreen(Screen parent) {
+                  super(Text.literal("Ustawienia hitboxow"));
+                  this.parent = parent;
+              }
+
+              @Override
+              protected void init() {
+                  int x = width / 2 - 100;
+                  addDrawableChild(ButtonWidget.builder(label("Hitboxy", cfg.enabled), b -> {
+                      cfg.enabled = !cfg.enabled;
+                      b.setMessage(label("Hitboxy", cfg.enabled));
+                  }).dimensions(x, 40, 200, 20).build());
+                  addDrawableChild(ButtonWidget.builder(label("Twoj hitbox (F5)", cfg.showOwn), b -> {
+                      cfg.showOwn = !cfg.showOwn;
+                      b.setMessage(label("Twoj hitbox (F5)", cfg.showOwn));
+                  }).dimensions(x, 64, 200, 20).build());
+
+                  colorField(x, 104, cfg.normalColor, c -> cfg.normalColor = c);
+                  colorField(x, 144, cfg.targetColor, c -> cfg.targetColor = c);
+
+                  addDrawableChild(ButtonWidget.builder(Text.literal("Gotowe"), b -> close())
+                          .dimensions(x, 180, 200, 20).build());
+              }
+
+              private static Text label(String name, boolean on) {
+                  return Text.literal(name + ": " + (on ? "WL" : "WYL"));
+              }
+
+              private void colorField(int x, int y, int color, IntConsumer setter) {
+                  TextFieldWidget field = new TextFieldWidget(textRenderer, x, y, 170, 20, Text.literal("Kolor"));
+                  field.setMaxLength(6);
+                  field.setText(String.format("%06X", color));
+                  field.setChangedListener(s -> {
+                      if (s.matches("[0-9a-fA-F]{6}")) setter.accept(Integer.parseInt(s, 16));
+                  });
+                  addDrawableChild(field);
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+                  super.render(ctx, mouseX, mouseY, delta);
+                  int x = width / 2 - 100;
+                  ctx.drawCenteredTextWithShadow(textRenderer, title, width / 2, 20, 0xFFFFFF);
+                  ctx.drawTextWithShadow(textRenderer, "Zwykly kolor (HEX)", x, 92, 0xFFFFFF);
+                  ctx.drawTextWithShadow(textRenderer, "Kolor po najechaniu (HEX)", x, 132, 0xFFFFFF);
+                  ctx.fill(x + 178, 104, x + 198, 124, 0xFF000000 | cfg.normalColor);
+                  ctx.fill(x + 178, 144, x + 198, 164, 0xFF000000 | cfg.targetColor);
+              }
+
+              @Override
+              public void close() {
+                  cfg.save();
+                  client.setScreen(parent);
+              }
+          }
+          KONIEC
+          cat > src/main/java/com/example/hitbox/ModMenuHook.java <<'KONIEC'
+          package com.example.hitbox;
+
+          import com.terraformersmc.modmenu.api.ConfigScreenFactory;
+          import com.terraformersmc.modmenu.api.ModMenuApi;
+
+          public class ModMenuHook implements ModMenuApi {
+              @Override
+              public ConfigScreenFactory<?> getModConfigScreenFactory() {
+                  return ConfigScreen::new;
+              }
+          }
+          KONIEC
+      - run: gradle build --no-daemon
+        working-directory: mod
+      - uses: actions/upload-artifact@v4
+        with:
+          name: playerhitbox
+          path: mod/build/libs/*.jar
